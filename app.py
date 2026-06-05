@@ -21,6 +21,8 @@ from src.highlighting import highlight_chunk_text
 from src.reset import reset_demo_data
 from src.schemas import FIELD_LABELS
 from src.memory import list_turns
+from src.processing_display import ProcessingDisplay
+from src.processing_progress import reset_progress_callback, set_progress_callback
 
 
 def format_field_value(value) -> str:
@@ -94,7 +96,12 @@ def render_agentic_review(application: dict, application_id: ObjectId) -> None:
     field_evidence = application.get("fieldEvidence", {})
     if not field_evidence and extracted:
         chunks = list(get_db().chunks.find({"applicationId": application_id}))
-        field_evidence = build_field_evidence(extracted, chunks, application_id=application_id)
+        field_evidence = build_field_evidence(
+            extracted,
+            chunks,
+            application_id=application_id,
+            raw_text=application.get("extractedRawText"),
+        )
         if field_evidence:
             get_db().applications.update_one(
                 {"_id": application_id},
@@ -137,7 +144,7 @@ def render_agentic_review(application: dict, application_id: ObjectId) -> None:
             if image_bytes:
                 st.image(image_bytes, caption=f"p.{evidence.get('page', '?')}")
             elif evidence:
-                st.caption(f"p.{evidence.get('page', '?')}: {evidence.get('snippet', '')}")
+                st.caption(f"p.{evidence.get('page', '?')}")
             else:
                 st.caption("No evidence")
 
@@ -169,8 +176,24 @@ def render_application_status(application: dict) -> None:
         st.info(f"Application status: {status}")
 
 
+def _visible_chat_turns(turns: list[dict]) -> list[dict]:
+    visible: list[dict] = []
+    for index, turn in enumerate(turns):
+        content = turn.get("content", "")
+        role = turn.get("role", "")
+        if role == "system" and content:
+            prev = turns[index - 1] if index else None
+            nxt = turns[index + 1] if index + 1 < len(turns) else None
+            if (prev and prev.get("content") == content) or (
+                nxt and nxt.get("content") == content
+            ):
+                continue
+        visible.append(turn)
+    return visible
+
+
 def render_chat_history(application_id: ObjectId) -> None:
-    turns = list_turns(application_id)
+    turns = _visible_chat_turns(list_turns(application_id))
     if not turns:
         st.caption("No conversation yet.")
         return
@@ -244,19 +267,41 @@ with tab_upload:
     st.subheader("Upload mortgage application PDF")
     uploaded = st.file_uploader("Choose a PDF", type=["pdf"])
     if uploaded and st.button("Process application", type="primary"):
-        with st.spinner("Uploading, chunking, embedding, and extracting..."):
-            application_id = create_application(uploaded.name)
-            result = process_uploaded_pdf(application_id, uploaded.getvalue(), uploaded.name)
-            st.session_state["current_application_id"] = application_id
-            st.success(result.get("message", "Processing complete."))
-            st.json(
-                {
-                    "status": result.get("status"),
-                    "schemaVersion": result.get("schema_version"),
-                    "missingFields": result.get("missing_fields", []),
-                }
+        with st.status(
+            "Uploading, chunking, embedding, and extracting...",
+            expanded=True,
+        ) as status:
+            display = ProcessingDisplay(st.empty())
+            display.begin(uploaded.name)
+
+            progress_token = set_progress_callback(display.on_progress)
+            try:
+                application_id = create_application(uploaded.name)
+                result = process_uploaded_pdf(
+                    application_id,
+                    uploaded.getvalue(),
+                    uploaded.name,
+                )
+            finally:
+                reset_progress_callback(progress_token)
+
+            display.finish()
+            status.update(
+                label="Processing complete",
+                state="complete",
+                expanded=False,
             )
-            st.rerun()
+
+        st.session_state["current_application_id"] = application_id
+        st.success(result.get("message", "Processing complete."))
+        st.json(
+            {
+                "status": result.get("status"),
+                "schemaVersion": result.get("schema_version"),
+                "missingFields": result.get("missing_fields", []),
+            }
+        )
+        st.rerun()
 
     if current_app:
         render_application_status(current_app)

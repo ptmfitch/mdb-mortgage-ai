@@ -10,7 +10,8 @@ from src.embeddings import VoyageEmbeddings
 from src.evidence import build_field_evidence
 from src.extraction import classify_schema, extract_fields, merge_supplement
 from src.grove_llm import get_llm
-from src.memory import list_turns, recall_turns, store_turn
+from src.memory import list_qa_turns, list_turns, recall_turns, store_turn
+from src.processing_progress import report
 from src.schemas import FIELD_LABELS, find_missing_fields
 
 READY_FOR_APPROVAL_MESSAGE = (
@@ -27,6 +28,7 @@ class ProcessState(TypedDict, total=False):
     document_text: str
     schema_version: str
     extracted_data: dict
+    extracted_raw_text: dict[str, str]
     missing_fields: list[str]
     status: str
     message: str
@@ -43,6 +45,12 @@ def create_application(filename: str) -> ObjectId:
         "receivedAt": datetime.utcnow(),
     }
     result = get_db().applications.insert_one(doc)
+    borrower = borrower_name or "Unknown Applicant"
+    report(
+        "create_application",
+        application_id=result.inserted_id,
+        borrower_name=borrower,
+    )
     return result.inserted_id
 
 
@@ -59,9 +67,17 @@ def _ingest_document(state: ProcessState) -> ProcessState:
     )
 
     document_id = fs.put(pdf_bytes, filename=filename)
+    report("gridfs_upload", document_id=document_id, filename=filename)
+
     pages = extract_pages(pdf_bytes)
+    report("extract_pages", page_count=len(pages))
+
     chunks = chunk_pages(pages)
+    report("chunk_pages", chunk_count=len(chunks))
+
     embeddings = embed_chunks(chunks, VoyageEmbeddings())
+    embedding_dims = len(embeddings[0]) if embeddings else 0
+    report("embed_chunks", chunk_count=len(chunks), embedding_dims=embedding_dims)
 
     chunk_docs = []
     for chunk, embedding in zip(chunks, embeddings):
@@ -78,6 +94,7 @@ def _ingest_document(state: ProcessState) -> ProcessState:
         )
     if chunk_docs:
         db.chunks.insert_many(chunk_docs)
+    report("insert_chunks", chunk_count=len(chunk_docs), embedding_dims=embedding_dims)
 
     document_text = "\n\n".join(page.text for page in pages)
     db.applications.update_one(
@@ -97,12 +114,26 @@ def _ingest_document(state: ProcessState) -> ProcessState:
 
 def _classify_schema(state: ProcessState) -> ProcessState:
     schema_version = classify_schema(state["document_text"])
+    report("classify_schema", schema_version=schema_version)
     return {**state, "schema_version": schema_version}
 
 
 def _extract_fields(state: ProcessState) -> ProcessState:
-    extracted_data = extract_fields(state["document_text"], state["schema_version"])
-    return {**state, "extracted_data": extracted_data}
+    extracted_data, extracted_raw_text = extract_fields(
+        state["document_text"],
+        state["schema_version"],
+    )
+    field_count = sum(1 for value in extracted_data.values() if value is not None)
+    report(
+        "extract_fields",
+        schema_version=state["schema_version"],
+        field_count=field_count,
+    )
+    return {
+        **state,
+        "extracted_data": extracted_data,
+        "extracted_raw_text": extracted_raw_text,
+    }
 
 
 def _check_completeness(state: ProcessState) -> ProcessState:
@@ -123,6 +154,7 @@ def _check_completeness(state: ProcessState) -> ProcessState:
         state["extracted_data"],
         chunks,
         application_id=state["application_id"],
+        raw_text=state.get("extracted_raw_text"),
     )
     db.applications.update_one(
         {"_id": state["application_id"]},
@@ -130,6 +162,7 @@ def _check_completeness(state: ProcessState) -> ProcessState:
             "$set": {
                 "schemaVersion": state["schema_version"],
                 "extractedData": state["extracted_data"],
+                "extractedRawText": state.get("extracted_raw_text", {}),
                 "fieldEvidence": field_evidence,
                 "missingFields": missing_fields,
                 "processingStatus": status,
@@ -138,20 +171,19 @@ def _check_completeness(state: ProcessState) -> ProcessState:
         },
     )
 
+    report(
+        "check_completeness",
+        status=status,
+        missing_count=len(missing_fields),
+    )
+
     store_turn(
         state["application_id"],
-        role="system",
+        role="assistant" if status == "READY" else "system",
         content=message,
         action="extract_status",
         fields_discussed=missing_fields,
     )
-    if status == "READY":
-        store_turn(
-            state["application_id"],
-            role="assistant",
-            content=message,
-            action="extract_status",
-        )
 
     return {
         **state,
@@ -208,7 +240,7 @@ def process_supplement_pdf(application_id: ObjectId, pdf_bytes: bytes, filename:
         )
 
     schema_version = application.get("schemaVersion") or classify_schema(combined_text)
-    extracted_data = extract_fields(combined_text, schema_version)
+    extracted_data, extracted_raw_text = extract_fields(combined_text, schema_version)
     missing_fields = find_missing_fields(extracted_data, schema_version)
     status = "READY" if not missing_fields else "INCOMPLETE"
     message = (
@@ -219,13 +251,19 @@ def process_supplement_pdf(application_id: ObjectId, pdf_bytes: bytes, filename:
 
     db = get_db()
     chunks = list(db.chunks.find({"applicationId": application_id}))
-    field_evidence = build_field_evidence(extracted_data, chunks, application_id=application_id)
+    field_evidence = build_field_evidence(
+        extracted_data,
+        chunks,
+        application_id=application_id,
+        raw_text=extracted_raw_text,
+    )
     db.applications.update_one(
         {"_id": application_id},
         {
             "$set": {
                 "schemaVersion": schema_version,
                 "extractedData": extracted_data,
+                "extractedRawText": extracted_raw_text,
                 "fieldEvidence": field_evidence,
                 "missingFields": missing_fields,
                 "processingStatus": status,
@@ -245,8 +283,14 @@ def process_supplement_pdf(application_id: ObjectId, pdf_bytes: bytes, filename:
 
 
 def _refresh_field_evidence(application_id: ObjectId, extracted_data: dict) -> dict:
+    application = get_db().applications.find_one({"_id": application_id}) or {}
     chunks = list(get_db().chunks.find({"applicationId": application_id}))
-    return build_field_evidence(extracted_data, chunks, application_id=application_id)
+    return build_field_evidence(
+        extracted_data,
+        chunks,
+        application_id=application_id,
+        raw_text=application.get("extractedRawText"),
+    )
 
 
 def _parse_review_value(field: str, raw_value: str):
@@ -381,13 +425,42 @@ def apply_text_supplement(application_id: ObjectId, field: str, value: str) -> d
     }
 
 
+def _format_recent_qa_context(turns: list[dict]) -> str:
+    if not turns:
+        return "None"
+    return "\n\n".join(
+        f"[{turn['role']} turn={turn.get('turnIndex', '?')}]\n{turn['content']}"
+        for turn in turns
+    )
+
+
+def _previous_user_qa_questions(turns: list[dict]) -> list[str]:
+    return [turn["content"] for turn in turns if turn.get("role") == "user"]
+
+
+def _content_filter_blocked(exc: Exception) -> bool:
+    error_text = str(exc).casefold()
+    return "content_filter" in error_text or "responsibleai" in error_text
+
+
+def _content_filter_explanation(question: str) -> str:
+    return (
+        "I wasn't able to answer your question because the AI provider's responsible-AI "
+        "content filter blocked the request before a response could be generated. "
+        "This sometimes happens with certain phrasing, even when the question itself is harmless.\n\n"
+        f'Your question was: "{question}"\n\n'
+        "Try rephrasing it — for example, ask about a specific field on the application, "
+        "a detail from the uploaded document, or the applicant's employment or income."
+    )
+
+
 def answer_question(application_id: ObjectId, question: str) -> dict:
     application = get_db().applications.find_one({"_id": application_id})
     if not application:
         raise ValueError("Application not found")
 
-    store_turn(application_id, role="user", content=question, action="qa")
-
+    recent_qa = list_qa_turns(application_id, limit=8)
+    previous_questions = _previous_user_qa_questions(recent_qa)
     chunks = search_chunks(application_id, question, limit=5)
     memory_turns = recall_turns(application_id, question, limit=3)
     extracted_data = application.get("extractedData", {})
@@ -405,16 +478,33 @@ def answer_question(application_id: ObjectId, question: str) -> dict:
         for key, value in extracted_data.items()
         if value is not None
     )
+    previous_questions_context = (
+        "\n".join(f"- {item}" for item in previous_questions) if previous_questions else "None"
+    )
 
     prompt = (
         "You are a mortgage application assistant. Answer using the extracted fields, "
         "document evidence, and conversation history. Cite evidence when possible.\n\n"
         f"EXTRACTED FIELDS:\n{fields_context or 'None'}\n\n"
         f"DOCUMENT EVIDENCE:\n{chunk_context or 'None'}\n\n"
-        f"CONVERSATION HISTORY:\n{memory_context or 'None'}\n\n"
-        f"QUESTION:\n{question}"
+        "RECENT CONVERSATION (chronological, excludes the current question):\n"
+        f"{_format_recent_qa_context(recent_qa)}\n\n"
+        "PREVIOUS USER QUESTIONS (oldest to newest):\n"
+        f"{previous_questions_context}\n\n"
+        f"RELEVANT MEMORY (semantic search):\n{memory_context or 'None'}\n\n"
+        "If the user asks what they previously or just asked, answer using PREVIOUS USER "
+        "QUESTIONS only. The current question is not a previous question.\n\n"
+        f"CURRENT QUESTION:\n{question}"
     )
-    answer = get_llm().invoke(prompt).content.strip()
+
+    store_turn(application_id, role="user", content=question, action="qa")
+    try:
+        answer = get_llm().invoke(prompt).content.strip()
+    except Exception as exc:
+        if _content_filter_blocked(exc):
+            answer = _content_filter_explanation(question)
+        else:
+            raise
     cited_chunk_ids = [chunk["_id"] for chunk in chunks if "_id" in chunk]
 
     store_turn(
