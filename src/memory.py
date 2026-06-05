@@ -46,6 +46,17 @@ def store_turn(
     return result.inserted_id
 
 
+def list_qa_turns(application_id: ObjectId, limit: int = 8) -> list[dict]:
+    turns = list(
+        get_db()["agent_memory"]
+        .find({"applicationId": application_id, "metadata.action": "qa"})
+        .sort("turnIndex", -1)
+        .limit(limit)
+    )
+    turns.reverse()
+    return turns
+
+
 def list_turns(application_id: ObjectId) -> list[dict]:
     return list(
         get_db()["agent_memory"]
